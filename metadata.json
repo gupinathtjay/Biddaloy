@@ -1,0 +1,6 @@
+{
+  "name": "Biddaloy — Bangladesh School Management Platform",
+  "description": "Multi-tenant Kindergarten and High School management platform for Bangladesh with offline-first attendance, NCTB GPA calculation, bKash/cash fee ledger, bilingual Bangla-English UI, and PWA support.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
