@@ -26,7 +26,9 @@ import {
   staff,
   studentGuardians,
   students,
+  studentUpdateHistory,
   subjects,
+  users,
 } from '../../db/schema.ts';
 import {
   type AuthRequest,
@@ -35,6 +37,13 @@ import {
   writeAuditLog,
 } from '../../middleware/auth.ts';
 import { DEFAULT_NCTB_GRADING_RULES } from '../../lib/grading.ts';
+import {
+  canRoleEditStudents,
+  computeStudentFieldDiffs,
+  type StudentEditableSnapshot,
+  validateStudentPhotoUrl,
+  validateStudentUpdatePayload,
+} from '../../lib/studentUpdate.ts';
 
 export const schoolCoreRouter = Router();
 
@@ -529,25 +538,21 @@ schoolCoreRouter.get(
       const classIdFilter = req.query.classId ? Number(req.query.classId) : null;
       const statusFilter = String(req.query.status || '').trim();
 
-      const stuRows = await db
-        .select()
-        .from(students)
-        .where(eq(students.schoolId, schoolId))
-        .orderBy(desc(students.createdAt));
-      const enrollRows = await db
-        .select()
-        .from(enrollments)
-        .where(eq(enrollments.schoolId, schoolId));
-      const classRows = await db.select().from(classes).where(eq(classes.schoolId, schoolId));
-      const sectionRows = await db.select().from(sections).where(eq(sections.schoolId, schoolId));
-      const sgRows = await db
-        .select()
-        .from(studentGuardians)
-        .where(eq(studentGuardians.schoolId, schoolId));
-      const guardianRows = await db
-        .select()
-        .from(guardians)
-        .where(eq(guardians.schoolId, schoolId));
+      const [stuRows, enrollRows, classRows, sectionRows, shiftRows, sessionRows, sgRows, guardianRows] =
+        await Promise.all([
+          db
+            .select()
+            .from(students)
+            .where(eq(students.schoolId, schoolId))
+            .orderBy(desc(students.createdAt)),
+          db.select().from(enrollments).where(eq(enrollments.schoolId, schoolId)),
+          db.select().from(classes).where(eq(classes.schoolId, schoolId)),
+          db.select().from(sections).where(eq(sections.schoolId, schoolId)),
+          db.select().from(shifts).where(eq(shifts.schoolId, schoolId)),
+          db.select().from(academicSessions).where(eq(academicSessions.schoolId, schoolId)),
+          db.select().from(studentGuardians).where(eq(studentGuardians.schoolId, schoolId)),
+          db.select().from(guardians).where(eq(guardians.schoolId, schoolId)),
+        ]);
 
       // Guardian / Student role isolation
       let allowedStudentIds: Set<number> | null = null;
@@ -567,34 +572,69 @@ schoolCoreRouter.get(
 
       const classMap = new Map(classRows.map((c) => [c.id, c]));
       const sectionMap = new Map(sectionRows.map((s) => [s.id, s]));
+      const shiftMap = new Map(shiftRows.map((sh) => [sh.id, sh]));
+      const sessionMap = new Map(sessionRows.map((ses) => [ses.id, ses]));
+      const guardianMap = new Map(guardianRows.map((g) => [g.id, g]));
 
       const enriched = stuRows
-        .filter((s) => {
+        .map((s) => {
+          const activeEnr =
+            enrollRows.find((e) => e.studentId === s.id && e.status === 'active') ??
+            enrollRows.find((e) => e.studentId === s.id);
+          const studentLinks = sgRows.filter((l) => l.studentId === s.id);
+          const primaryLink = studentLinks.find((l) => l.isPrimary) ?? studentLinks[0];
+          const primaryGuardian = primaryLink ? guardianMap.get(primaryLink.guardianId) : undefined;
+          return { s, activeEnr, primaryLink, primaryGuardian };
+        })
+        .filter(({ s, activeEnr, primaryGuardian }) => {
           if (allowedStudentIds && !allowedStudentIds.has(s.id)) return false;
           if (statusFilter && s.status !== statusFilter) return false;
-          const activeEnr = enrollRows.find((e) => e.studentId === s.id && e.status === 'active');
           if (req.schoolRole === 'teacher' && req.assignedClassIds && req.assignedClassIds.length > 0) {
             if (!activeEnr || !req.assignedClassIds.includes(activeEnr.classId)) return false;
           }
           if (classIdFilter && (!activeEnr || activeEnr.classId !== classIdFilter)) return false;
           if (search) {
-            const hay = `${s.nameEn} ${s.nameBn} ${s.studentCode} ${s.fatherName} ${s.emergencyContact}`.toLowerCase();
+            const hay = [
+              s.nameEn,
+              s.nameBn,
+              s.studentCode,
+              s.fatherName,
+              s.motherName,
+              s.emergencyContact,
+              primaryGuardian?.nameEn ?? '',
+              primaryGuardian?.phone ?? '',
+              primaryGuardian?.email ?? '',
+            ]
+              .join(' ')
+              .toLowerCase();
             if (!hay.includes(search)) return false;
           }
           return true;
         })
-        .map((s) => {
-          const activeEnr = enrollRows.find((e) => e.studentId === s.id && e.status === 'active');
+        .map(({ s, activeEnr, primaryLink, primaryGuardian }) => {
           const cls = activeEnr ? classMap.get(activeEnr.classId) : undefined;
           const sec = activeEnr?.sectionId ? sectionMap.get(activeEnr.sectionId) : undefined;
+          const shf = activeEnr?.shiftId ? shiftMap.get(activeEnr.shiftId) : undefined;
+          const ses = activeEnr ? sessionMap.get(activeEnr.sessionId) : undefined;
           return {
             ...s,
+            primaryGuardian: primaryGuardian
+              ? {
+                  id: primaryGuardian.id,
+                  nameEn: primaryGuardian.nameEn,
+                  phone: primaryGuardian.phone,
+                  email: primaryGuardian.email,
+                  relationship: primaryLink?.relationship ?? 'Guardian',
+                }
+              : null,
             enrollment: activeEnr
               ? {
                   ...activeEnr,
+                  sessionName: ses?.name ?? '',
                   className: cls?.name ?? '',
                   classNameBn: cls?.nameBn ?? '',
                   sectionName: sec?.name ?? '',
+                  shiftName: shf?.name ?? '',
                 }
               : null,
           };
@@ -626,10 +666,16 @@ schoolCoreRouter.post(
         presentAddress,
         permanentAddress,
         previousSchool,
+        admissionDate,
         fatherName,
+        fatherPhone,
+        fatherOccupation,
         motherName,
+        motherPhone,
+        motherOccupation,
         emergencyContact,
         medicalNotes,
+        specialInstructions,
         guardianConsent,
         classId,
         sectionId,
@@ -654,6 +700,12 @@ schoolCoreRouter.post(
         res.status(400).json({
           error: 'Guardian consent is required to collect and store student records.',
         });
+        return;
+      }
+
+      const photoCheck = validateStudentPhotoUrl(photoUrl);
+      if (!photoCheck.valid) {
+        res.status(400).json({ error: photoCheck.error || 'Invalid photograph.' });
         return;
       }
 
@@ -698,16 +750,24 @@ schoolCoreRouter.post(
           dob: String(dob),
           gender: String(gender),
           bloodGroup: String(bloodGroup ?? ''),
-          photoUrl: String(photoUrl ?? ''),
+          photoUrl: photoCheck.value,
           presentAddress: String(presentAddress ?? ''),
           permanentAddress: String(permanentAddress ?? ''),
           previousSchool: String(previousSchool ?? ''),
+          admissionDate: String(admissionDate || getDhakaToday()),
           fatherName: String(fatherName ?? ''),
+          fatherPhone: String(fatherPhone ?? ''),
+          fatherOccupation: String(fatherOccupation ?? ''),
           motherName: String(motherName ?? ''),
+          motherPhone: String(motherPhone ?? ''),
+          motherOccupation: String(motherOccupation ?? ''),
           emergencyContact: String(emergencyContact ?? guardianPhone ?? ''),
           medicalNotes: String(medicalNotes ?? ''),
+          specialInstructions: String(specialInstructions ?? ''),
           guardianConsent: Boolean(guardianConsent),
           status: initialStatus === 'pending' ? 'pending' : 'active',
+          updatedByUserId: req.authUser!.id,
+          updatedAt: new Date(),
         })
         .returning();
 
@@ -777,6 +837,10 @@ schoolCoreRouter.get(
     try {
       const schoolId = req.schoolId!;
       const studentId = Number(req.params.studentId);
+      if (!Number.isInteger(studentId) || studentId <= 0) {
+        res.status(400).json({ error: 'Invalid student ID.' });
+        return;
+      }
 
       const [student] = await db
         .select()
@@ -795,6 +859,9 @@ schoolCoreRouter.get(
         invoiceRows,
         paymentRows,
         classRows,
+        sectionRows,
+        shiftRows,
+        sessionRows,
       ] = await Promise.all([
         db
           .select()
@@ -825,10 +892,13 @@ schoolCoreRouter.get(
           .where(and(eq(payments.studentId, studentId), eq(payments.schoolId, schoolId)))
           .orderBy(desc(payments.paidAt)),
         db.select().from(classes).where(eq(classes.schoolId, schoolId)),
+        db.select().from(sections).where(eq(sections.schoolId, schoolId)),
+        db.select().from(shifts).where(eq(shifts.schoolId, schoolId)),
+        db.select().from(academicSessions).where(eq(academicSessions.schoolId, schoolId)),
       ]);
 
       const guardianIds = sgLinks.map((l) => l.guardianId);
-      const linkedGuardians =
+      const linkedGuardiansRaw =
         guardianIds.length > 0
           ? await db
               .select()
@@ -836,7 +906,43 @@ schoolCoreRouter.get(
               .where(and(eq(guardians.schoolId, schoolId), inArray(guardians.id, guardianIds)))
           : [];
 
-      const activeEnr = enrollmentRows.find((e) => e.status === 'active');
+      // Enforce per-student role isolation
+      if (req.schoolRole === 'guardian') {
+        const isMyWard = linkedGuardiansRaw.some(
+          (g) => g.userId === req.authUser!.id || g.email.toLowerCase() === req.authUser!.email,
+        );
+        if (!isMyWard) {
+          res.status(403).json({ error: 'Access denied: You can only view your linked student.' });
+          return;
+        }
+      } else if (req.schoolRole === 'student' && student.userId !== req.authUser!.id) {
+        res.status(403).json({ error: 'Access denied: You can only view your own profile.' });
+        return;
+      }
+
+      const activeEnr = enrollmentRows.find((e) => e.status === 'active') ?? enrollmentRows[0];
+      if (
+        req.schoolRole === 'teacher' &&
+        req.assignedClassIds &&
+        req.assignedClassIds.length > 0 &&
+        (!activeEnr || !req.assignedClassIds.includes(activeEnr.classId))
+      ) {
+        res.status(403).json({ error: 'Access denied: Student is outside your assigned classes.' });
+        return;
+      }
+
+      const linkedGuardians = linkedGuardiansRaw
+        .map((g) => {
+          const link = sgLinks.find((l) => l.guardianId === g.id);
+          return {
+            ...g,
+            relationship: link?.relationship ?? 'Guardian',
+            isPrimary: link?.isPrimary ?? false,
+            isEmergency: link?.isEmergency ?? false,
+          };
+        })
+        .sort((a, b) => Number(b.isPrimary) - Number(a.isPrimary));
+
       const hwRows = activeEnr
         ? await db
             .select()
@@ -845,11 +951,44 @@ schoolCoreRouter.get(
             .orderBy(desc(homework.createdAt))
         : [];
 
+      const canSeeHistory = canRoleEditStudents(req.schoolRole);
+      const updateHistoryRows = canSeeHistory
+        ? await db
+            .select()
+            .from(studentUpdateHistory)
+            .where(
+              and(
+                eq(studentUpdateHistory.schoolId, schoolId),
+                eq(studentUpdateHistory.studentId, studentId),
+              ),
+            )
+            .orderBy(desc(studentUpdateHistory.createdAt))
+            .limit(25)
+        : [];
+
+      let updatedByName = '';
+      if (student.updatedByUserId) {
+        const [modifier] = await db
+          .select({ displayName: users.displayName, email: users.email })
+          .from(users)
+          .where(eq(users.id, student.updatedByUserId))
+          .limit(1);
+        updatedByName = modifier ? modifier.displayName || modifier.email : '';
+      }
+
       res.json({
-        student,
+        student: {
+          ...student,
+          admissionDate:
+            student.admissionDate || new Date(student.createdAt).toISOString().slice(0, 10),
+          updatedByName,
+        },
         enrollments: enrollmentRows.map((e) => ({
           ...e,
+          sessionName: sessionRows.find((s) => s.id === e.sessionId)?.name ?? '',
           className: classRows.find((c) => c.id === e.classId)?.name ?? '',
+          sectionName: sectionRows.find((sec) => sec.id === e.sectionId)?.name ?? '',
+          shiftName: shiftRows.find((sh) => sh.id === e.shiftId)?.name ?? '',
         })),
         guardians: linkedGuardians,
         attendanceHistory: attRows,
@@ -857,6 +996,7 @@ schoolCoreRouter.get(
         invoices: invoiceRows,
         payments: paymentRows,
         homework: hwRows,
+        updateHistory: updateHistoryRows,
       });
     } catch (error) {
       console.error('Student profile error:', error);
@@ -865,43 +1005,458 @@ schoolCoreRouter.get(
   },
 );
 
+async function handleStudentUpdate(req: AuthRequest, res: import('express').Response): Promise<void> {
+  try {
+    const schoolId = req.schoolId!;
+    const studentId = Number(req.params.studentId);
+    if (!Number.isInteger(studentId) || studentId <= 0) {
+      res.status(400).json({ error: 'Invalid student ID.' });
+      return;
+    }
+
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const validation = validateStudentUpdatePayload(body, {
+      requireCoreFields: req.method === 'PUT',
+    });
+    if (!validation.valid) {
+      res.status(400).json({ error: validation.errors[0], errors: validation.errors });
+      return;
+    }
+
+    const result = await db.transaction(async (tx) => {
+      const [existingStudent] = await tx
+        .select()
+        .from(students)
+        .where(and(eq(students.id, studentId), eq(students.schoolId, schoolId)));
+      if (!existingStudent) {
+        return { kind: 'not_found' as const };
+      }
+
+      const [
+        existingLinks,
+        existingEnrollments,
+        classRows,
+        sectionRows,
+        shiftRows,
+        sessionRows,
+      ] = await Promise.all([
+        tx
+          .select()
+          .from(studentGuardians)
+          .where(and(eq(studentGuardians.studentId, studentId), eq(studentGuardians.schoolId, schoolId))),
+        tx
+          .select()
+          .from(enrollments)
+          .where(and(eq(enrollments.studentId, studentId), eq(enrollments.schoolId, schoolId))),
+        tx.select().from(classes).where(eq(classes.schoolId, schoolId)),
+        tx.select().from(sections).where(eq(sections.schoolId, schoolId)),
+        tx.select().from(shifts).where(eq(shifts.schoolId, schoolId)),
+        tx.select().from(academicSessions).where(eq(academicSessions.schoolId, schoolId)),
+      ]);
+
+      const primaryLink = existingLinks.find((l) => l.isPrimary) ?? existingLinks[0];
+      let existingGuardian: typeof guardians.$inferSelect | undefined;
+      if (primaryLink) {
+        const [gRow] = await tx
+          .select()
+          .from(guardians)
+          .where(and(eq(guardians.id, primaryLink.guardianId), eq(guardians.schoolId, schoolId)));
+        existingGuardian = gRow;
+      }
+
+      const activeEnr =
+        existingEnrollments.find((e) => e.status === 'active') ?? existingEnrollments[0];
+
+      // Validate relational IDs belong to this school if provided
+      const targetSessionId =
+        'sessionId' in body && body.sessionId !== '' && body.sessionId !== null
+          ? Number(body.sessionId)
+          : activeEnr?.sessionId;
+      const targetClassId =
+        'classId' in body && body.classId !== '' && body.classId !== null
+          ? Number(body.classId)
+          : activeEnr?.classId;
+      const targetSectionId =
+        'sectionId' in body
+          ? body.sectionId === '' || body.sectionId === null
+            ? null
+            : Number(body.sectionId)
+          : activeEnr?.sectionId ?? null;
+      const targetShiftId =
+        'shiftId' in body
+          ? body.shiftId === '' || body.shiftId === null
+            ? null
+            : Number(body.shiftId)
+          : activeEnr?.shiftId ?? null;
+
+      if (targetSessionId && !sessionRows.some((s) => s.id === targetSessionId)) {
+        return {
+          kind: 'bad_request' as const,
+          error: 'Selected academic session does not belong to this school.',
+        };
+      }
+      if (targetClassId && !classRows.some((c) => c.id === targetClassId)) {
+        return {
+          kind: 'bad_request' as const,
+          error: 'Selected class does not belong to this school.',
+        };
+      }
+      if (targetSectionId && !sectionRows.some((s) => s.id === targetSectionId)) {
+        return {
+          kind: 'bad_request' as const,
+          error: 'Selected section does not belong to this school.',
+        };
+      }
+      if (targetShiftId && !shiftRows.some((sh) => sh.id === targetShiftId)) {
+        return {
+          kind: 'bad_request' as const,
+          error: 'Selected shift does not belong to this school.',
+        };
+      }
+
+      const photoCheck =
+        'photoUrl' in body
+          ? validateStudentPhotoUrl(body.photoUrl)
+          : { valid: true, value: existingStudent.photoUrl };
+      if (!photoCheck.valid) {
+        return { kind: 'bad_request' as const, error: photoCheck.error || 'Invalid photograph.' };
+      }
+
+      const studentUpdates: Partial<typeof students.$inferInsert> = {
+        updatedAt: new Date(),
+        updatedByUserId: req.authUser!.id,
+      };
+      if (typeof body.nameEn === 'string') studentUpdates.nameEn = body.nameEn.trim();
+      if (typeof body.nameBn === 'string') studentUpdates.nameBn = body.nameBn.trim();
+      if (typeof body.dob === 'string') studentUpdates.dob = body.dob.trim();
+      if (typeof body.gender === 'string') studentUpdates.gender = body.gender.trim().toLowerCase();
+      if (typeof body.bloodGroup === 'string') studentUpdates.bloodGroup = body.bloodGroup.trim();
+      if ('photoUrl' in body) studentUpdates.photoUrl = photoCheck.value;
+      if (typeof body.presentAddress === 'string') studentUpdates.presentAddress = body.presentAddress.trim();
+      if (typeof body.permanentAddress === 'string')
+        studentUpdates.permanentAddress = body.permanentAddress.trim();
+      if (typeof body.previousSchool === 'string') studentUpdates.previousSchool = body.previousSchool.trim();
+      if (typeof body.admissionDate === 'string') studentUpdates.admissionDate = body.admissionDate.trim();
+      if (typeof body.fatherName === 'string') studentUpdates.fatherName = body.fatherName.trim();
+      if (typeof body.fatherPhone === 'string') studentUpdates.fatherPhone = body.fatherPhone.trim();
+      if (typeof body.fatherOccupation === 'string')
+        studentUpdates.fatherOccupation = body.fatherOccupation.trim();
+      if (typeof body.motherName === 'string') studentUpdates.motherName = body.motherName.trim();
+      if (typeof body.motherPhone === 'string') studentUpdates.motherPhone = body.motherPhone.trim();
+      if (typeof body.motherOccupation === 'string')
+        studentUpdates.motherOccupation = body.motherOccupation.trim();
+      if (typeof body.emergencyContact === 'string')
+        studentUpdates.emergencyContact = body.emergencyContact.trim();
+      if (typeof body.medicalNotes === 'string') studentUpdates.medicalNotes = body.medicalNotes.trim();
+      if (typeof body.specialInstructions === 'string')
+        studentUpdates.specialInstructions = body.specialInstructions.trim();
+      if (typeof body.guardianConsent === 'boolean') {
+        studentUpdates.guardianConsent = body.guardianConsent;
+        if (body.guardianConsent !== existingStudent.guardianConsent) {
+          studentUpdates.consentTimestamp = new Date();
+        }
+      }
+      if (
+        body.status === 'active' ||
+        body.status === 'pending' ||
+        body.status === 'archived' ||
+        body.status === 'transferred'
+      ) {
+        studentUpdates.status = body.status;
+      }
+
+      const [updatedStudent] = await tx
+        .update(students)
+        .set(studentUpdates)
+        .where(and(eq(students.id, studentId), eq(students.schoolId, schoolId)))
+        .returning();
+
+      // Update or link primary guardian without creating duplicates
+      const guardianFieldsProvided =
+        'guardianName' in body ||
+        'guardianPhone' in body ||
+        'guardianEmail' in body ||
+        'guardianRelationship' in body;
+
+      let updatedGuardian = existingGuardian;
+      let updatedRelationship = primaryLink?.relationship ?? 'Father';
+
+      if (guardianFieldsProvided) {
+        const nextGuardianName =
+          typeof body.guardianName === 'string'
+            ? body.guardianName.trim()
+            : existingGuardian?.nameEn ?? '';
+        const nextGuardianPhone =
+          typeof body.guardianPhone === 'string'
+            ? body.guardianPhone.trim()
+            : existingGuardian?.phone ?? '';
+        const nextGuardianEmail =
+          typeof body.guardianEmail === 'string'
+            ? body.guardianEmail.trim().toLowerCase()
+            : existingGuardian?.email ?? '';
+        const nextGuardianRel =
+          typeof body.guardianRelationship === 'string' && body.guardianRelationship.trim()
+            ? body.guardianRelationship.trim()
+            : primaryLink?.relationship ?? 'Father';
+
+        if (existingGuardian && primaryLink) {
+          const [gUpdated] = await tx
+            .update(guardians)
+            .set({
+              nameEn: nextGuardianName || existingGuardian.nameEn,
+              phone: nextGuardianPhone,
+              email: nextGuardianEmail,
+              address: updatedStudent.presentAddress || existingGuardian.address,
+            })
+            .where(and(eq(guardians.id, existingGuardian.id), eq(guardians.schoolId, schoolId)))
+            .returning();
+          updatedGuardian = gUpdated;
+          updatedRelationship = nextGuardianRel;
+
+          await tx
+            .update(studentGuardians)
+            .set({ relationship: nextGuardianRel })
+            .where(
+              and(
+                eq(studentGuardians.id, primaryLink.id),
+                eq(studentGuardians.schoolId, schoolId),
+              ),
+            );
+        } else if (nextGuardianName || nextGuardianPhone || nextGuardianEmail) {
+          const [gCreated] = await tx
+            .insert(guardians)
+            .values({
+              schoolId,
+              nameEn: nextGuardianName || updatedStudent.fatherName || 'Guardian',
+              phone: nextGuardianPhone || updatedStudent.emergencyContact || '',
+              email: nextGuardianEmail,
+              address: updatedStudent.presentAddress || '',
+            })
+            .returning();
+          await tx.insert(studentGuardians).values({
+            schoolId,
+            studentId,
+            guardianId: gCreated.id,
+            relationship: nextGuardianRel,
+            isPrimary: true,
+            isEmergency: true,
+          });
+          updatedGuardian = gCreated;
+          updatedRelationship = nextGuardianRel;
+        }
+      }
+
+      // Update active enrollment record cleanly (never overwriting historical marks/payments)
+      const enrollmentFieldsProvided =
+        'sessionId' in body ||
+        'classId' in body ||
+        'sectionId' in body ||
+        'shiftId' in body ||
+        'rollNumber' in body ||
+        'academicGroup' in body;
+
+      let updatedEnrollment = activeEnr;
+      if (enrollmentFieldsProvided) {
+        const nextRoll =
+          'rollNumber' in body && body.rollNumber !== '' && body.rollNumber !== null
+            ? Number(body.rollNumber)
+            : activeEnr?.rollNumber ?? 1;
+        const nextGroup =
+          typeof body.academicGroup === 'string' && body.academicGroup.trim()
+            ? body.academicGroup.trim()
+            : activeEnr?.academicGroup ?? 'general';
+
+        if (activeEnr) {
+          const [enrUpdated] = await tx
+            .update(enrollments)
+            .set({
+              sessionId: targetSessionId ?? activeEnr.sessionId,
+              classId: targetClassId ?? activeEnr.classId,
+              sectionId: targetSectionId,
+              shiftId: targetShiftId,
+              rollNumber: nextRoll,
+              academicGroup: nextGroup,
+            })
+            .where(and(eq(enrollments.id, activeEnr.id), eq(enrollments.schoolId, schoolId)))
+            .returning();
+          updatedEnrollment = enrUpdated;
+        } else if (targetSessionId && targetClassId) {
+          const [enrCreated] = await tx
+            .insert(enrollments)
+            .values({
+              schoolId,
+              studentId,
+              sessionId: targetSessionId,
+              classId: targetClassId,
+              sectionId: targetSectionId,
+              shiftId: targetShiftId,
+              rollNumber: nextRoll,
+              academicGroup: nextGroup,
+              status: 'active',
+            })
+            .returning();
+          updatedEnrollment = enrCreated;
+        }
+      }
+
+      const classLookup = new Map(classRows.map((c) => [c.id, c.name]));
+      const sectionLookup = new Map(sectionRows.map((s) => [s.id, s.name]));
+      const shiftLookup = new Map(shiftRows.map((sh) => [sh.id, sh.name]));
+      const sessionLookup = new Map(sessionRows.map((ses) => [ses.id, ses.name]));
+
+      const beforeSnapshot: StudentEditableSnapshot = {
+        nameEn: existingStudent.nameEn,
+        nameBn: existingStudent.nameBn,
+        dob: existingStudent.dob,
+        gender: existingStudent.gender,
+        bloodGroup: existingStudent.bloodGroup,
+        photoUrl: existingStudent.photoUrl,
+        presentAddress: existingStudent.presentAddress,
+        permanentAddress: existingStudent.permanentAddress,
+        fatherName: existingStudent.fatherName,
+        fatherPhone: existingStudent.fatherPhone,
+        fatherOccupation: existingStudent.fatherOccupation,
+        motherName: existingStudent.motherName,
+        motherPhone: existingStudent.motherPhone,
+        motherOccupation: existingStudent.motherOccupation,
+        guardianName: existingGuardian?.nameEn ?? '',
+        guardianRelationship: primaryLink?.relationship ?? '',
+        guardianPhone: existingGuardian?.phone ?? '',
+        guardianEmail: existingGuardian?.email ?? '',
+        emergencyContact: existingStudent.emergencyContact,
+        sessionId: activeEnr ? String(activeEnr.sessionId) : '',
+        sessionName: activeEnr ? sessionLookup.get(activeEnr.sessionId) ?? '' : '',
+        classId: activeEnr ? String(activeEnr.classId) : '',
+        className: activeEnr ? classLookup.get(activeEnr.classId) ?? '' : '',
+        sectionId: activeEnr?.sectionId ? String(activeEnr.sectionId) : '',
+        sectionName: activeEnr?.sectionId ? sectionLookup.get(activeEnr.sectionId) ?? '' : 'Unassigned',
+        rollNumber: activeEnr ? String(activeEnr.rollNumber) : '',
+        shiftId: activeEnr?.shiftId ? String(activeEnr.shiftId) : '',
+        shiftName: activeEnr?.shiftId ? shiftLookup.get(activeEnr.shiftId) ?? '' : 'Unassigned',
+        academicGroup: activeEnr?.academicGroup ?? 'general',
+        previousSchool: existingStudent.previousSchool,
+        admissionDate: existingStudent.admissionDate,
+        status: existingStudent.status,
+        medicalNotes: existingStudent.medicalNotes,
+        specialInstructions: existingStudent.specialInstructions,
+        guardianConsent: existingStudent.guardianConsent,
+      };
+
+      const afterSnapshot: StudentEditableSnapshot = {
+        nameEn: updatedStudent.nameEn,
+        nameBn: updatedStudent.nameBn,
+        dob: updatedStudent.dob,
+        gender: updatedStudent.gender,
+        bloodGroup: updatedStudent.bloodGroup,
+        photoUrl: updatedStudent.photoUrl,
+        presentAddress: updatedStudent.presentAddress,
+        permanentAddress: updatedStudent.permanentAddress,
+        fatherName: updatedStudent.fatherName,
+        fatherPhone: updatedStudent.fatherPhone,
+        fatherOccupation: updatedStudent.fatherOccupation,
+        motherName: updatedStudent.motherName,
+        motherPhone: updatedStudent.motherPhone,
+        motherOccupation: updatedStudent.motherOccupation,
+        guardianName: updatedGuardian?.nameEn ?? '',
+        guardianRelationship: updatedRelationship,
+        guardianPhone: updatedGuardian?.phone ?? '',
+        guardianEmail: updatedGuardian?.email ?? '',
+        emergencyContact: updatedStudent.emergencyContact,
+        sessionId: updatedEnrollment ? String(updatedEnrollment.sessionId) : '',
+        sessionName: updatedEnrollment ? sessionLookup.get(updatedEnrollment.sessionId) ?? '' : '',
+        classId: updatedEnrollment ? String(updatedEnrollment.classId) : '',
+        className: updatedEnrollment ? classLookup.get(updatedEnrollment.classId) ?? '' : '',
+        sectionId: updatedEnrollment?.sectionId ? String(updatedEnrollment.sectionId) : '',
+        sectionName: updatedEnrollment?.sectionId
+          ? sectionLookup.get(updatedEnrollment.sectionId) ?? ''
+          : 'Unassigned',
+        rollNumber: updatedEnrollment ? String(updatedEnrollment.rollNumber) : '',
+        shiftId: updatedEnrollment?.shiftId ? String(updatedEnrollment.shiftId) : '',
+        shiftName: updatedEnrollment?.shiftId
+          ? shiftLookup.get(updatedEnrollment.shiftId) ?? ''
+          : 'Unassigned',
+        academicGroup: updatedEnrollment?.academicGroup ?? 'general',
+        previousSchool: updatedStudent.previousSchool,
+        admissionDate: updatedStudent.admissionDate,
+        status: updatedStudent.status,
+        medicalNotes: updatedStudent.medicalNotes,
+        specialInstructions: updatedStudent.specialInstructions,
+        guardianConsent: updatedStudent.guardianConsent,
+      };
+
+      const diffs = computeStudentFieldDiffs(beforeSnapshot, afterSnapshot);
+
+      if (diffs.length > 0) {
+        await tx.insert(studentUpdateHistory).values({
+          schoolId,
+          studentId,
+          modifiedByUserId: req.authUser!.id,
+          modifiedByName: req.authUser!.displayName,
+          modifiedByEmail: req.authUser!.email,
+          modifiedByRole: req.schoolRole || 'principal',
+          changesJson: diffs,
+        });
+      }
+
+      return {
+        kind: 'ok' as const,
+        student: updatedStudent,
+        enrollment: updatedEnrollment ?? null,
+        guardian: updatedGuardian ?? null,
+        diffs,
+      };
+    });
+
+    if (result.kind === 'not_found') {
+      res.status(404).json({ error: 'Student not found.' });
+      return;
+    }
+    if (result.kind === 'bad_request') {
+      res.status(400).json({ error: result.error });
+      return;
+    }
+
+    if (result.diffs.length > 0) {
+      await writeAuditLog({
+        schoolId,
+        actorUserId: req.authUser!.id,
+        actorEmail: req.authUser!.email,
+        action: 'STUDENT_UPDATED',
+        resourceType: 'student',
+        resourceId: studentId,
+        metadata: {
+          studentCode: result.student.studentCode,
+          changedFields: result.diffs.map((d) => d.field),
+          changeCount: result.diffs.length,
+        },
+      });
+    }
+
+    res.json({
+      student: result.student,
+      enrollment: result.enrollment,
+      guardian: result.guardian,
+      changesRecorded: result.diffs.length,
+      changes: result.diffs,
+    });
+  } catch (error) {
+    console.error('Update student error:', error);
+    res.status(500).json({ error: 'Failed to update student record.' });
+  }
+}
+
 schoolCoreRouter.patch(
   '/schools/:schoolId/students/:studentId',
   requireAuth,
   requireSchoolAccess(['principal', 'office_admin']),
-  async (req: AuthRequest, res) => {
-    try {
-      const schoolId = req.schoolId!;
-      const studentId = Number(req.params.studentId);
-      const { status, nameEn, nameBn, emergencyContact, medicalNotes, presentAddress } =
-        req.body ?? {};
+  handleStudentUpdate,
+);
 
-      const updates: Partial<typeof students.$inferInsert> = {};
-      if (status === 'active' || status === 'pending' || status === 'archived' || status === 'transferred') {
-        updates.status = status;
-      }
-      if (typeof nameEn === 'string') updates.nameEn = nameEn;
-      if (typeof nameBn === 'string') updates.nameBn = nameBn;
-      if (typeof emergencyContact === 'string') updates.emergencyContact = emergencyContact;
-      if (typeof medicalNotes === 'string') updates.medicalNotes = medicalNotes;
-      if (typeof presentAddress === 'string') updates.presentAddress = presentAddress;
-
-      const [updated] = await db
-        .update(students)
-        .set(updates)
-        .where(and(eq(students.id, studentId), eq(students.schoolId, schoolId)))
-        .returning();
-
-      if (!updated) {
-        res.status(404).json({ error: 'Student not found.' });
-        return;
-      }
-      res.json({ student: updated });
-    } catch (error) {
-      console.error('Update student error:', error);
-      res.status(500).json({ error: 'Failed to update student record.' });
-    }
-  },
+schoolCoreRouter.put(
+  '/schools/:schoolId/students/:studentId',
+  requireAuth,
+  requireSchoolAccess(['principal', 'office_admin']),
+  handleStudentUpdate,
 );
 
 schoolCoreRouter.post(

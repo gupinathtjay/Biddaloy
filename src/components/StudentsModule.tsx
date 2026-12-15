@@ -1,8 +1,18 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { ArrowUpRight, Download, Eye, Plus, Search, UserCheck } from 'lucide-react';
+import { ArrowUpRight, Download, Eye, History, Pencil, Plus, Search, UserCheck } from 'lucide-react';
 import { schoolFetch } from '../lib/firebase.ts';
 import { formatBdt, formatDhakaDate, type Language, TRANSLATIONS } from '../lib/i18n.ts';
-import type { AcademicSession, SchoolClass, SchoolSection, StudentRecord } from '../types/sms.ts';
+import { canRoleEditStudents } from '../lib/studentUpdate.ts';
+import type {
+  AcademicSession,
+  SchoolClass,
+  SchoolSection,
+  SchoolShift,
+  StudentGuardianInfo,
+  StudentRecord,
+  StudentUpdateHistoryEntry,
+} from '../types/sms.ts';
+import { EditStudentModal } from './EditStudentModal.tsx';
 
 interface StudentsModuleProps {
   schoolId: number;
@@ -12,12 +22,22 @@ interface StudentsModuleProps {
 
 interface StudentProfileDetail {
   student: StudentRecord;
-  enrollments: { id: number; className: string; rollNumber: number; academicGroup: string; status: string }[];
-  guardians: { id: number; nameEn: string; phone: string; email: string; address: string }[];
+  enrollments: {
+    id: number;
+    sessionName?: string;
+    className: string;
+    sectionName?: string;
+    shiftName?: string;
+    rollNumber: number;
+    academicGroup: string;
+    status: string;
+  }[];
+  guardians: StudentGuardianInfo[];
   attendanceHistory: { id: number; date: string; period: string; status: string }[];
   marks: { id: number; subjectId: number; totalMarks: string; letterGrade: string; gpa: string }[];
   invoices: { id: number; invoiceNumber: string; monthLabel: string; totalAmount: number; paidAmount: number; status: string }[];
   homework: { id: number; title: string; deadline: string }[];
+  updateHistory?: StudentUpdateHistoryEntry[];
 }
 
 export const StudentsModule: React.FC<StudentsModuleProps> = ({
@@ -29,6 +49,7 @@ export const StudentsModule: React.FC<StudentsModuleProps> = ({
   const [classes, setClasses] = useState<SchoolClass[]>([]);
   const [sections, setSections] = useState<SchoolSection[]>([]);
   const [sessions, setSessions] = useState<AcademicSession[]>([]);
+  const [shifts, setShifts] = useState<SchoolShift[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [success, setSuccess] = useState('');
@@ -41,6 +62,7 @@ export const StudentsModule: React.FC<StudentsModuleProps> = ({
   const [showPromoteModal, setShowPromoteModal] = useState(false);
   const [selectedIds, setSelectedIds] = useState<number[]>([]);
   const [profileDetail, setProfileDetail] = useState<StudentProfileDetail | null>(null);
+  const [editingStudentId, setEditingStudentId] = useState<number | null>(null);
 
   const [admitForm, setAdmitForm] = useState({
     nameEn: '',
@@ -74,7 +96,7 @@ export const StudentsModule: React.FC<StudentsModuleProps> = ({
   });
 
   const t = TRANSLATIONS[lang];
-  const canEdit = schoolRole === 'principal' || schoolRole === 'office_admin' || schoolRole === 'super_admin_support';
+  const canEdit = canRoleEditStudents(schoolRole);
 
   const loadData = useCallback(async () => {
     setLoading(true);
@@ -96,6 +118,7 @@ export const StudentsModule: React.FC<StudentsModuleProps> = ({
       setClasses(acadData.classes ?? []);
       setSections(acadData.sections ?? []);
       setSessions(acadData.sessions ?? []);
+      setShifts(acadData.shifts ?? []);
       if (!admitForm.classId && acadData.classes?.length) {
         setAdmitForm((prev) => ({ ...prev, classId: String(acadData.classes[0].id) }));
       }
@@ -209,14 +232,26 @@ export const StudentsModule: React.FC<StudentsModuleProps> = ({
     }
   };
 
+  const handleEditSaved = async (updatedStudentId: number, summaryMessage: string) => {
+    setEditingStudentId(null);
+    setSuccess(summaryMessage);
+    await loadData();
+    if (profileDetail?.student.id === updatedStudentId) {
+      await handleViewProfile(updatedStudentId);
+    }
+  };
+
   const handleExportCsv = () => {
-    const header = 'Student ID,English Name,Bangla Name,Class,Roll,Gender,Blood Group,Emergency Contact,Status\n';
+    const header =
+      'Student ID,English Name,Bangla Name,Class,Section,Roll,Gender,Blood Group,Guardian,Emergency Contact,Status\n';
     const rows = students
       .map(
         (s) =>
           `"${s.studentCode}","${s.nameEn}","${s.nameBn}","${s.enrollment?.className || ''}","${
-            s.enrollment?.rollNumber || ''
-          }","${s.gender}","${s.bloodGroup}","${s.emergencyContact}","${s.status}"`,
+            s.enrollment?.sectionName || ''
+          }","${s.enrollment?.rollNumber || ''}","${s.gender}","${s.bloodGroup}","${
+            s.primaryGuardian?.nameEn || s.fatherName || ''
+          }","${s.emergencyContact}","${s.status}"`,
       )
       .join('\n');
     const blob = new Blob([header + rows], { type: 'text/csv;charset=utf-8;' });
@@ -366,8 +401,23 @@ export const StudentsModule: React.FC<StudentsModuleProps> = ({
                       {st.studentCode}
                     </td>
                     <td className="px-4 py-3">
-                      <div className="font-semibold text-slate-900">{st.nameEn}</div>
-                      <div className="text-slate-500">{st.nameBn || '—'}</div>
+                      <div className="flex items-center gap-2.5">
+                        {st.photoUrl ? (
+                          <img
+                            src={st.photoUrl}
+                            alt={st.nameEn}
+                            className="w-8 h-8 rounded-lg object-cover border border-slate-200 shrink-0"
+                          />
+                        ) : (
+                          <div className="w-8 h-8 rounded-lg bg-emerald-50 border border-emerald-200/70 text-emerald-900 flex items-center justify-center text-[11px] font-bold shrink-0">
+                            {st.nameEn.slice(0, 2).toUpperCase()}
+                          </div>
+                        )}
+                        <div>
+                          <div className="font-semibold text-slate-900">{st.nameEn}</div>
+                          <div className="text-slate-500">{st.nameBn || '—'}</div>
+                        </div>
+                      </div>
                     </td>
                     <td className="px-4 py-3 text-slate-700">
                       <div>
@@ -382,8 +432,10 @@ export const StudentsModule: React.FC<StudentsModuleProps> = ({
                       </div>
                     </td>
                     <td className="px-4 py-3 text-slate-700">
-                      <div>{st.fatherName || '—'}</div>
-                      <div className="text-slate-500 font-mono">{st.emergencyContact || '—'}</div>
+                      <div>{st.primaryGuardian?.nameEn || st.fatherName || '—'}</div>
+                      <div className="text-slate-500 font-mono">
+                        {st.emergencyContact || st.primaryGuardian?.phone || '—'}
+                      </div>
                     </td>
                     <td className="px-4 py-3">
                       <span
@@ -398,34 +450,46 @@ export const StudentsModule: React.FC<StudentsModuleProps> = ({
                         {st.status}
                       </span>
                     </td>
-                    <td className="px-4 py-3 text-right space-x-2 whitespace-nowrap">
-                      <button
-                        type="button"
-                        onClick={() => handleViewProfile(st.id)}
-                        className="inline-flex items-center gap-1 rounded-md border border-slate-200 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100 cursor-pointer"
-                      >
-                        <Eye className="w-3 h-3" />
-                        Profile
-                      </button>
-                      {canEdit && st.status === 'pending' && (
+                    <td className="px-4 py-3 text-right whitespace-nowrap">
+                      <div className="inline-flex items-center justify-end gap-1.5">
                         <button
                           type="button"
-                          onClick={() => handleUpdateStatus(st.id, 'active')}
-                          className="inline-flex items-center gap-1 rounded-md bg-emerald-800 px-2.5 py-1 text-xs font-medium text-white hover:bg-emerald-900 cursor-pointer"
+                          onClick={() => handleViewProfile(st.id)}
+                          className="inline-flex items-center gap-1 rounded-md border border-slate-200 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100 cursor-pointer"
                         >
-                          <UserCheck className="w-3 h-3" />
-                          Approve
+                          <Eye className="w-3 h-3" />
+                          Profile
                         </button>
-                      )}
-                      {canEdit && st.status === 'active' && (
-                        <button
-                          type="button"
-                          onClick={() => handleUpdateStatus(st.id, 'archived')}
-                          className="rounded-md border border-slate-200 px-2 py-1 text-xs text-slate-600 hover:bg-slate-100 cursor-pointer"
-                        >
-                          Archive
-                        </button>
-                      )}
+                        {canEdit && (
+                          <button
+                            type="button"
+                            onClick={() => setEditingStudentId(st.id)}
+                            className="inline-flex items-center gap-1 rounded-md border border-emerald-700/30 bg-emerald-50 px-2.5 py-1 text-xs font-medium text-emerald-900 hover:bg-emerald-100 cursor-pointer"
+                          >
+                            <Pencil className="w-3 h-3" />
+                            Edit
+                          </button>
+                        )}
+                        {canEdit && st.status === 'pending' && (
+                          <button
+                            type="button"
+                            onClick={() => handleUpdateStatus(st.id, 'active')}
+                            className="inline-flex items-center gap-1 rounded-md bg-emerald-800 px-2.5 py-1 text-xs font-medium text-white hover:bg-emerald-900 cursor-pointer"
+                          >
+                            <UserCheck className="w-3 h-3" />
+                            Approve
+                          </button>
+                        )}
+                        {canEdit && st.status === 'active' && (
+                          <button
+                            type="button"
+                            onClick={() => handleUpdateStatus(st.id, 'archived')}
+                            className="rounded-md border border-slate-200 px-2 py-1 text-xs text-slate-600 hover:bg-slate-100 cursor-pointer"
+                          >
+                            Archive
+                          </button>
+                        )}
+                      </div>
                     </td>
                   </tr>
                 ))}
@@ -717,53 +781,121 @@ export const StudentsModule: React.FC<StudentsModuleProps> = ({
 
       {/* Modal: Full Student Profile */}
       {profileDetail && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 overflow-y-auto">
+        <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/50 p-4 overflow-y-auto">
           <div className="w-full max-w-3xl rounded-xl bg-white p-6 shadow-xl border border-slate-200 space-y-5 my-8 max-h-[90vh] overflow-y-auto">
-            <div className="flex items-start justify-between gap-4 border-b border-slate-200 pb-4">
-              <div>
-                <p className="text-xs font-mono text-emerald-800">{profileDetail.student.studentCode}</p>
-                <h2 className="text-lg font-bold text-slate-900">
-                  {profileDetail.student.nameEn}{' '}
-                  {profileDetail.student.nameBn ? `· ${profileDetail.student.nameBn}` : ''}
-                </h2>
-                <p className="text-xs text-slate-500 mt-0.5">
-                  DOB: {profileDetail.student.dob} · Blood Group:{' '}
-                  {profileDetail.student.bloodGroup || 'N/A'} · Status: {profileDetail.student.status}
-                </p>
+            <div className="flex flex-wrap items-start justify-between gap-4 border-b border-slate-200 pb-4">
+              <div className="flex items-start gap-3.5">
+                {profileDetail.student.photoUrl ? (
+                  <img
+                    src={profileDetail.student.photoUrl}
+                    alt={profileDetail.student.nameEn}
+                    className="w-16 h-16 rounded-xl object-cover border border-slate-200 shrink-0"
+                  />
+                ) : (
+                  <div className="w-16 h-16 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-900 flex items-center justify-center text-base font-bold shrink-0">
+                    {profileDetail.student.nameEn.slice(0, 2).toUpperCase()}
+                  </div>
+                )}
+                <div>
+                  <p className="text-xs font-mono tabular-nums text-emerald-800">
+                    {profileDetail.student.studentCode}
+                  </p>
+                  <h2 className="text-lg font-bold text-slate-900">
+                    {profileDetail.student.nameEn}{' '}
+                    {profileDetail.student.nameBn ? `· ${profileDetail.student.nameBn}` : ''}
+                  </h2>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    DOB: <span className="font-mono">{profileDetail.student.dob}</span> · Gender:{' '}
+                    <span className="capitalize">{profileDetail.student.gender}</span> · Blood Group:{' '}
+                    {profileDetail.student.bloodGroup || 'N/A'} · Status:{' '}
+                    <span className="capitalize font-medium">{profileDetail.student.status}</span>
+                  </p>
+                  {profileDetail.student.updatedAt && (
+                    <p className="text-[11px] text-slate-400 mt-1">
+                      Last updated: {formatDhakaDate(profileDetail.student.updatedAt, lang)}
+                      {profileDetail.student.updatedByName
+                        ? ` by ${profileDetail.student.updatedByName}`
+                        : ''}
+                    </p>
+                  )}
+                </div>
               </div>
-              <button
-                type="button"
-                onClick={() => setProfileDetail(null)}
-                className="rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-700 cursor-pointer"
-              >
-                Close
-              </button>
+              <div className="flex items-center gap-2">
+                {canEdit && (
+                  <button
+                    type="button"
+                    onClick={() => setEditingStudentId(profileDetail.student.id)}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-800 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-900 cursor-pointer"
+                  >
+                    <Pencil className="w-3.5 h-3.5" />
+                    Edit Student
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setProfileDetail(null)}
+                  className="rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+                >
+                  Close
+                </button>
+              </div>
             </div>
 
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
               <div className="border border-slate-200 rounded-lg p-4 space-y-1.5">
-                <h3 className="font-semibold text-slate-900">Family & Guardian Information</h3>
-                <p>Father: {profileDetail.student.fatherName || '—'}</p>
-                <p>Mother: {profileDetail.student.motherName || '—'}</p>
+                <h3 className="font-semibold text-slate-900">Parent & Guardian Information</h3>
+                <p>
+                  Father: <span className="font-medium">{profileDetail.student.fatherName || '—'}</span>
+                  {profileDetail.student.fatherPhone ? ` (${profileDetail.student.fatherPhone})` : ''}
+                  {profileDetail.student.fatherOccupation
+                    ? ` · ${profileDetail.student.fatherOccupation}`
+                    : ''}
+                </p>
+                <p>
+                  Mother: <span className="font-medium">{profileDetail.student.motherName || '—'}</span>
+                  {profileDetail.student.motherPhone ? ` (${profileDetail.student.motherPhone})` : ''}
+                  {profileDetail.student.motherOccupation
+                    ? ` · ${profileDetail.student.motherOccupation}`
+                    : ''}
+                </p>
                 <p>Emergency Contact: {profileDetail.student.emergencyContact || '—'}</p>
-                <p>Address: {profileDetail.student.presentAddress || '—'}</p>
+                <p>Present Address: {profileDetail.student.presentAddress || '—'}</p>
+                <p>Permanent Address: {profileDetail.student.permanentAddress || '—'}</p>
                 {profileDetail.guardians.map((g) => (
-                  <p key={g.id} className="text-slate-600 pt-1">
-                    Linked Guardian: {g.nameEn} ({g.phone}) {g.email ? `· ${g.email}` : ''}
+                  <p key={g.id} className="text-slate-700 pt-1 border-t border-slate-100">
+                    Guardian ({g.relationship}): <span className="font-medium">{g.nameEn}</span> ·{' '}
+                    <span className="font-mono">{g.phone || '—'}</span>
+                    {g.email ? ` · ${g.email}` : ''}
                   </p>
                 ))}
               </div>
 
               <div className="border border-slate-200 rounded-lg p-4 space-y-1.5">
-                <h3 className="font-semibold text-slate-900">Academic History</h3>
+                <h3 className="font-semibold text-slate-900">Academic & Medical Summary</h3>
                 {profileDetail.enrollments.map((enr) => (
                   <div key={enr.id} className="flex justify-between py-1 border-b border-slate-100">
                     <span>
-                      {enr.className} (Roll #{enr.rollNumber})
+                      {enr.sessionName ? `${enr.sessionName} · ` : ''}
+                      {enr.className}
+                      {enr.sectionName ? ` (${enr.sectionName})` : ''}
+                      {enr.shiftName ? ` · ${enr.shiftName}` : ''} · Roll #{enr.rollNumber}
                     </span>
                     <span className="capitalize text-slate-500">{enr.status}</span>
                   </div>
                 ))}
+                <p className="pt-1">
+                  Admission Date:{' '}
+                  <span className="font-mono">{profileDetail.student.admissionDate || '—'}</span>
+                </p>
+                <p>Previous School: {profileDetail.student.previousSchool || '—'}</p>
+                <p>Medical Notes: {profileDetail.student.medicalNotes || 'None reported'}</p>
+                <p>Special Instructions: {profileDetail.student.specialInstructions || 'None'}</p>
+                <p>
+                  Guardian Consent:{' '}
+                  <span className="font-medium">
+                    {profileDetail.student.guardianConsent ? 'Verified' : 'Pending'}
+                  </span>
+                </p>
               </div>
             </div>
 
@@ -772,12 +904,16 @@ export const StudentsModule: React.FC<StudentsModuleProps> = ({
                 <h3 className="font-semibold text-slate-900">
                   Recent Attendance ({profileDetail.attendanceHistory.length} days)
                 </h3>
-                {profileDetail.attendanceHistory.slice(0, 6).map((a) => (
-                  <div key={a.id} className="flex justify-between">
-                    <span className="font-mono">{formatDhakaDate(a.date, lang)}</span>
-                    <span className="capitalize font-medium">{a.status}</span>
-                  </div>
-                ))}
+                {profileDetail.attendanceHistory.length === 0 ? (
+                  <p className="text-slate-500">No attendance recorded yet.</p>
+                ) : (
+                  profileDetail.attendanceHistory.slice(0, 6).map((a) => (
+                    <div key={a.id} className="flex justify-between">
+                      <span className="font-mono">{formatDhakaDate(a.date, lang)}</span>
+                      <span className="capitalize font-medium">{a.status}</span>
+                    </div>
+                  ))
+                )}
               </div>
 
               <div className="border border-slate-200 rounded-lg p-4 space-y-2">
@@ -796,8 +932,78 @@ export const StudentsModule: React.FC<StudentsModuleProps> = ({
                 )}
               </div>
             </div>
+
+            {/* Authorized-Only Information Update History */}
+            {canEdit && (
+              <div className="border border-slate-200 rounded-lg p-4 space-y-3 text-xs">
+                <div className="flex items-center justify-between">
+                  <h3 className="font-semibold text-slate-900 inline-flex items-center gap-1.5">
+                    <History className="w-4 h-4 text-emerald-800" />
+                    Information Update History
+                  </h3>
+                  <span className="text-[11px] text-slate-500">
+                    Authorized administrator audit log
+                  </span>
+                </div>
+
+                {!profileDetail.updateHistory || profileDetail.updateHistory.length === 0 ? (
+                  <p className="text-slate-500">No profile modifications recorded yet.</p>
+                ) : (
+                  <div className="space-y-2.5 max-h-56 overflow-y-auto pr-1">
+                    {profileDetail.updateHistory.map((entry) => (
+                      <div
+                        key={entry.id}
+                        className="rounded-lg border border-slate-100 bg-slate-50 p-3 space-y-1.5"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-600">
+                          <span className="font-semibold text-slate-900">
+                            {entry.modifiedByName || entry.modifiedByEmail} ({entry.modifiedByRole})
+                          </span>
+                          <span className="font-mono tabular-nums">
+                            {new Date(entry.createdAt).toLocaleString('en-GB', {
+                              timeZone: 'Asia/Dhaka',
+                              dateStyle: 'medium',
+                              timeStyle: 'short',
+                            })}
+                          </span>
+                        </div>
+                        <div className="divide-y divide-slate-200/70">
+                          {entry.changesJson.map((chg, idx) => (
+                            <div key={`${entry.id}-${idx}`} className="py-1 flex flex-wrap justify-between gap-2">
+                              <span className="font-medium text-slate-700">{chg.label}</span>
+                              <span className="text-slate-600">
+                                <span className="line-through text-slate-400 mr-1.5">
+                                  {chg.oldValue}
+                                </span>
+                                <span className="text-emerald-800 font-medium">→ {chg.newValue}</span>
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         </div>
+      )}
+
+      {/* Modal: Edit Student Information */}
+      {canEdit && editingStudentId !== null && (
+        <EditStudentModal
+          schoolId={schoolId}
+          schoolRole={schoolRole}
+          studentId={editingStudentId}
+          lang={lang}
+          classes={classes}
+          sections={sections}
+          sessions={sessions}
+          shifts={shifts}
+          onClose={() => setEditingStudentId(null)}
+          onSaved={handleEditSaved}
+        />
       )}
     </div>
   );

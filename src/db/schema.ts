@@ -278,14 +278,22 @@ export const students = pgTable(
     presentAddress: text('present_address').notNull().default(''),
     permanentAddress: text('permanent_address').notNull().default(''),
     previousSchool: text('previous_school').notNull().default(''),
+    admissionDate: text('admission_date').notNull().default(''),
     fatherName: text('father_name').notNull().default(''),
+    fatherPhone: text('father_phone').notNull().default(''),
+    fatherOccupation: text('father_occupation').notNull().default(''),
     motherName: text('mother_name').notNull().default(''),
+    motherPhone: text('mother_phone').notNull().default(''),
+    motherOccupation: text('mother_occupation').notNull().default(''),
     emergencyContact: text('emergency_contact').notNull().default(''),
     medicalNotes: text('medical_notes').notNull().default(''),
+    specialInstructions: text('special_instructions').notNull().default(''),
     guardianConsent: boolean('guardian_consent').notNull().default(true),
     consentTimestamp: timestamp('consent_timestamp').defaultNow(),
     userId: integer('user_id').references(() => users.id), // For High School student login
     status: text('status').notNull().default('active'), // 'pending' | 'active' | 'archived' | 'transferred'
+    updatedByUserId: integer('updated_by_user_id').references(() => users.id),
+    updatedAt: timestamp('updated_at').defaultNow().notNull(),
     createdAt: timestamp('created_at').defaultNow().notNull(),
   },
   (table) => [
@@ -363,6 +371,36 @@ export const enrollments = pgTable(
   (table) => [
     index('idx_enrollments_school').on(table.schoolId),
     index('idx_enrollments_student').on(table.studentId),
+  ],
+);
+
+export interface StudentFieldChangeEntry {
+  field: string;
+  label: string;
+  oldValue: string;
+  newValue: string;
+}
+
+export const studentUpdateHistory = pgTable(
+  'student_update_history',
+  {
+    id: serial('id').primaryKey(),
+    schoolId: integer('school_id')
+      .references(() => schools.id, { onDelete: 'cascade' })
+      .notNull(),
+    studentId: integer('student_id')
+      .references(() => students.id, { onDelete: 'cascade' })
+      .notNull(),
+    modifiedByUserId: integer('modified_by_user_id').references(() => users.id),
+    modifiedByName: text('modified_by_name').notNull().default(''),
+    modifiedByEmail: text('modified_by_email').notNull().default(''),
+    modifiedByRole: text('modified_by_role').notNull().default(''),
+    changesJson: jsonb('changes_json').$type<StudentFieldChangeEntry[]>().notNull().default([]),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+  },
+  (table) => [
+    index('idx_student_update_history_school').on(table.schoolId),
+    index('idx_student_update_history_student').on(table.studentId),
   ],
 );
 

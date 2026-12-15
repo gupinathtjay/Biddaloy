@@ -97,6 +97,44 @@ export interface SchoolSubject {
   passMarks: number;
 }
 
+export interface SchoolShift {
+  id: number;
+  schoolId: number;
+  name: string;
+  nameBn: string;
+  startTime: string;
+  endTime: string;
+}
+
+export interface StudentGuardianInfo {
+  id: number;
+  nameEn: string;
+  phone: string;
+  email: string;
+  address?: string;
+  occupation?: string;
+  relationship: string;
+  isPrimary?: boolean;
+  isEmergency?: boolean;
+}
+
+export interface StudentUpdateHistoryEntry {
+  id: number;
+  schoolId: number;
+  studentId: number;
+  modifiedByUserId: number | null;
+  modifiedByName: string;
+  modifiedByEmail: string;
+  modifiedByRole: string;
+  changesJson: {
+    field: string;
+    label: string;
+    oldValue: string;
+    newValue: string;
+  }[];
+  createdAt: string;
+}
+
 export interface StudentRecord {
   id: number;
   schoolId: number;
@@ -106,25 +144,47 @@ export interface StudentRecord {
   dob: string;
   gender: string;
   bloodGroup: string;
+  photoUrl: string;
   presentAddress: string;
   permanentAddress: string;
   previousSchool: string;
+  admissionDate: string;
   fatherName: string;
+  fatherPhone: string;
+  fatherOccupation: string;
   motherName: string;
+  motherPhone: string;
+  motherOccupation: string;
   emergencyContact: string;
   medicalNotes: string;
+  specialInstructions: string;
   guardianConsent: boolean;
+  consentTimestamp?: string;
   status: string;
+  updatedByUserId?: number | null;
+  updatedByName?: string;
+  updatedAt?: string;
   createdAt: string;
+  primaryGuardian?: {
+    id: number;
+    nameEn: string;
+    phone: string;
+    email: string;
+    relationship: string;
+  } | null;
   enrollment?: {
     id: number;
+    sessionId: number;
+    sessionName?: string;
     classId: number;
     sectionId: number | null;
+    shiftId: number | null;
     rollNumber: number;
     academicGroup: string;
     className: string;
     classNameBn: string;
     sectionName: string;
+    shiftName?: string;
   } | null;
 }
 
