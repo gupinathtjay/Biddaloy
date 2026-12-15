@@ -97,6 +97,18 @@ export default defineConfig(() => {
           }
         },
       },
+      {
+        name: 'disable-hmr-websocket-client',
+        apply: 'serve' as const,
+        transform(code: string, id: string) {
+          if (id.includes('vite/dist/client/client.mjs')) {
+            return code.replace(
+              /const transport = normalizeModuleRunnerTransport\(\(\(\) => \{[\s\S]*?\}\)\(\)\);/,
+              'const transport = normalizeModuleRunnerTransport({ connect() {}, disconnect() {}, send() {} });',
+            );
+          }
+        },
+      },
     ],
     resolve: {
       alias: {
@@ -104,7 +116,8 @@ export default defineConfig(() => {
       },
     },
     server: {
-      hmr: process.env.DISABLE_HMR !== 'true',
+      hmr: false as const,
+      ws: false as const,
       watch: process.env.DISABLE_HMR === 'true' ? null : {},
     },
   };
